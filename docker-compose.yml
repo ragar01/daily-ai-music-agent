@@ -1,0 +1,105 @@
+# =============================================================================
+# Daily Music Agent - local AI music pipeline (Docker Compose)
+#
+#   acestep : official ACE-Step 1.5 image, REST API mode (port 8001)
+#   ollama  : local LLM for lyrics/titles/genre prompts (port 11434)
+#   agent   : one-shot container that makes one song per run (built locally)
+#
+# Daily run (keeps acestep+ollama warm, models stay loaded):
+#   docker compose up -d            # start persistent services (once)
+#   docker compose run --rm agent   # make today's song (scheduled daily)
+#
+# Everything runs locally. No cloud APIs, no API keys.
+# Linux hosts need the NVIDIA Container Toolkit installed.
+# Windows hosts need Docker Desktop with the WSL2 backend (GPU works out of
+# the box on recent Docker Desktop releases).
+# =============================================================================
+
+services:
+  acestep:
+    # Built from the official ACE-Step-1.5 repo. Verified 2026-10-08: the repo
+    # publishes no prebuilt ghcr.io image (its docs and compose use build-from-
+    # source only), so the old `image: ghcr.io/ace-step/ace-step-1.5:latest`
+    # default would fail on first run. The repo's entrypoint honors the
+    # ACESTEP_* env vars below and runs the REST API on :8001.
+    # Optional: if a prebuilt image is published later, swap this block for
+    #   image: ghcr.io/ace-step/ace-step-1.5:latest
+    build:
+      context: https://github.com/ACE-Step/ACE-Step-1.5.git
+      dockerfile: Dockerfile
+    container_name: daily-music-acestep
+    environment:
+      - NVIDIA_VISIBLE_DEVICES=all
+      - ACESTEP_MODE=api                      # REST API instead of Gradio UI
+      - ACESTEP_CONFIG_PATH=${ACESTEP_CONFIG_PATH:-acestep-v15-turbo}
+      - ACESTEP_LM_MODEL_PATH=${ACESTEP_LM_MODEL_PATH:-acestep-5Hz-lm-0.6B}
+      - ACESTEP_LLM_BACKEND=${ACESTEP_LLM_BACKEND:-pt}
+      - ACESTEP_API_HOST=0.0.0.0              # reachable from the agent container
+      - ACESTEP_API_PORT=8001
+      - TOKENIZERS_PARALLELISM=false
+    ports:
+      - "${ACESTEP_PORT:-8001}:8001"
+    volumes:
+      - ./checkpoints:/app/checkpoints        # downloaded model weights persist here
+      - ./output:/app/output
+      - hf_cache:/root/.cache/huggingface
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu]
+    shm_size: "2gb"
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8001/health"]
+      interval: 60s
+      timeout: 10s
+      start_period: 300s                      # first model load takes a while
+      retries: 3
+
+  ollama:
+    image: ollama/ollama:latest
+    container_name: daily-music-ollama
+    ports:
+      - "${OLLAMA_PORT:-11434}:11434"
+    volumes:
+      - ollama_data:/root/.ollama            # pulled LLM weights persist here
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia                  # uses GPU if VRAM is free, else CPU/RAM
+              count: all
+              capabilities: [gpu]
+    restart: unless-stopped
+
+  agent:
+    build:
+      context: ./agent
+    image: daily-music-agent:latest
+    container_name: daily-music-agent
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      - ACESTEP_API_URL=http://acestep:8001
+      - OLLAMA_URL=http://ollama:11434
+      - SITE_DIR=/site
+    volumes:
+      - ./site:/site                          # songs, covers, index.html land here
+      - agent_cover_cache:/root/.cache/huggingface   # SD-Turbo weights persist here
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia                  # needed for local cover-art generation
+              count: all
+              capabilities: [gpu]
+    # No restart policy: runs once per `docker compose run --rm agent`.
+
+volumes:
+  hf_cache:
+  ollama_data:
+  agent_cover_cache:
